@@ -1,0 +1,67 @@
+namespace app
+
+@derive(Copy)
+pub enum Action {
+    Board, Add, Edit, Save, Remove, Index, Store, Show, Update, Destroy, Health, Style, Font,
+    Login, Register, Logout, Saved, Bookmark, Unbookmark,
+}
+
+pub fn routes() -> Vec<larablood.Route<Action>> {
+    let items: Vec<larablood.Route<Action>> = [
+        larablood.route(.Get, "/", "tasks.board", Action.Board),
+        larablood.route(.Post, "/tasks", "tasks.add", Action.Add, .Web, 303),
+        larablood.route(.Get, "/tasks/{id}/edit", "tasks.edit", Action.Edit),
+        larablood.route(.Post, "/tasks/{id}", "tasks.save", Action.Save, .Web, 303),
+        larablood.route(.Post, "/tasks/{id}/delete", "tasks.remove", Action.Remove, .Web, 303),
+        larablood.route(.Get, "/login", "login", Action.Login),
+        larablood.route(.Post, "/login", "login.submit", Action.Login, .Web, 303),
+        larablood.route(.Get, "/register", "register", Action.Register),
+        larablood.route(.Post, "/register", "register.submit", Action.Register, .Web, 303),
+        larablood.route(.Post, "/logout", "logout", Action.Logout, .Auth, 303),
+        larablood.route(.Get, "/saved", "saved.index", Action.Saved, .Auth),
+        larablood.route(.Post, "/saved/{id}", "saved.store", Action.Bookmark, .Auth, 303),
+        larablood.route(.Post, "/saved/{id}/remove", "saved.destroy", Action.Unbookmark, .Auth, 303),
+        larablood.route(.Get, "/up", "health", Action.Health, .Public),
+        larablood.route(.Get, "/app.css", "assets.css", Action.Style, .Public),
+        larablood.route(.Get, "/font.css", "assets.font", Action.Font, .Public),
+    ]
+    api(mut items)
+    items
+}
+
+pub layer Web(move table: Vec<larablood.Route<Action>>, name: str): http.App
+    needs { sql.Db, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, larablood.Events } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        larablood.register(table.view_of(), mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        larablood.handle(table.view_of(), req) { action, ctx =>
+            dispatch(action, req, ctx, name) catch {
+                http.Answered { answer } => answer,
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("Cannot read $path")
+                    http.Response.status(500)
+                },
+                std.Malformed { .. } => http.Response.status(500),
+                std.os.Errno { .. } => http.Response.status(500),
+                err => larablood.db_error(err),
+            }
+        }
+    }
+}
+
+priv fn dispatch(action: Action, req: http.Request, ctx: larablood.Context, name: str) -> http.Response
+    needs { sql.Db, std.sys.Fs, larablood.Events, std.sys.Clock, std.sys.Random }
+    fails { http.Answered, sql.Error, std.sys.IoError, std.Malformed, std.os.Errno } {
+    match action {
+        .Health => http.Response.json(200, "ok"),
+        .Style | .Font => {
+            let path = if action is .Style { "public/app.css" } else { "public/font.css" }
+            http.Response.ok(std.sys.Fs.read_text(path)?).with_content_type("text/css; charset=utf-8")
+        },
+        .Board | .Add | .Edit | .Save | .Remove => web_task(action, req, ctx, name)?,
+        .Login | .Register | .Logout | .Saved | .Bookmark | .Unbookmark => account(action, req, ctx, name)?,
+        .Index | .Store | .Show | .Update | .Destroy => api_task(action, req)?,
+    }
+}

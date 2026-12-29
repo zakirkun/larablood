@@ -1,0 +1,13 @@
+namespace larablood
+
+@derive(config.Config)
+pub struct Settings {
+    @config.Config(key: "APP_NAME") pub name: str = "LaraBlood",
+    @config.Config(key: "APP_PORT") pub port: u16 = 8000,
+    @config.Config(key: "DB_DATABASE") pub database: str = "storage/database.sqlite",
+}
+
+pub fn settings() -> Settings needs { std.sys.Fs, std.sys.Env } fails { config.Error } {
+    config.Loader.new().with_dotenv_file(".env", true)
+        .with_env_keys(["APP_NAME", "APP_PORT", "DB_DATABASE"]).decode<Settings>()?
+}

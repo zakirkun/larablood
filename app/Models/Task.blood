@@ -1,0 +1,49 @@
+namespace app
+
+@derive(sql.Table, std.Json, Eq, Show)
+@sql.Table(name: "tasks")
+pub struct Task {
+    pub id: i64,
+    pub title: str,
+    pub done: bool,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+pub fn Task.create(title: str, done: bool = false) -> Task needs { sql.Db, larablood.Events } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let task = tx.returning_one<Task>(sql"INSERT INTO tasks(title, done) VALUES($title, $done) RETURNING *")?
+        larablood.event(tx, "task.created", task.id)?
+        task
+    }?
+}
+
+pub fn Task.change(id: i64, title: Option<str>, done: Option<bool>) -> Task needs { sql.Db, larablood.Events } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let task = tx.returning_one<Task>(sql"UPDATE tasks SET title = COALESCE($title, title), done = COALESCE($done, done), updated_at = CURRENT_TIMESTAMP WHERE id = $id RETURNING *")?
+        larablood.event(tx, "task.updated", id)?
+        task
+    }?
+}
+
+pub fn Task.destroy(id: i64) needs { sql.Db, larablood.Events } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        if tx.exec(sql"DELETE FROM tasks WHERE id = $id")? == 0 { fail sql.Error.NotFound }
+        larablood.event(tx, "task.deleted", id)?
+    }?
+}
+
+@derive(std.Json)
+pub struct TaskPage {
+    pub data: Vec<Task>,
+    pub current_page: i64,
+    pub per_page: i64,
+    pub total: i64,
+}
+
+pub fn Task.page(page: larablood.Page, done: Option<bool>) -> TaskPage needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all([sql.opt(done, { d => sql.eq(sql.ident("done"), d) })])
+    let total = sql"SELECT count(*) FROM tasks $filter".scalar<i64>()?
+    let rows = sql"SELECT * FROM tasks $filter ORDER BY id DESC LIMIT ${page.size} OFFSET ${page.offset}".query_as<Task>()?
+    TaskPage { data: rows, current_page: page.number, per_page: page.size, total }
+}

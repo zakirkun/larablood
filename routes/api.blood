@@ -1,0 +1,5 @@
+namespace app
+
+priv fn api(mut items: Vec<larablood.Route<Action>>) {
+    larablood.api_resource(mut items, "/api/tasks", "api.tasks", .Index, .Store, .Show, .Update, .Destroy)
+}

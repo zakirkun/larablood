@@ -1,0 +1,136 @@
+namespace larablood
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(32)?)
+}
+
+priv fn fingerprint(value: str) -> str {
+    let digest = std.crypto.sha256(value)
+    std.enc.hex_str(digest[..])
+}
+
+pub fn issue_token(name: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let token = secret()?
+    let _ = sql"INSERT INTO access_tokens(name, digest, expires_at) VALUES($name, ${fingerprint(token)}, ${now() + 86400})".exec()?
+    token
+}
+
+priv fn authorize(req: http.Request) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, http.Answered } {
+    let token = req.bearer() ?? ""
+    if token.len() == 64 {
+        let found = sql"SELECT id FROM access_tokens WHERE digest = ${fingerprint(token)} AND expires_at > ${now()}".scalar_opt<i64>()?
+        if found is .Some(key) { return key }
+    }
+    fail http.Answered { answer: http.Response.status(401).with_header("WWW-Authenticate", "Bearer") }
+}
+
+priv fn start_session(req: http.Request, mut ctx: Context, signed_in: bool) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, http.Answered } {
+    let sid = http.cookie_str_opt(req.wire(), req.rx.view_of(), "larablood_session") ?? ""
+    let read = req.method() is .Get | .Head
+    let time = now()
+    if sid.len() == 64 {
+        let key = fingerprint(sid)
+        let found = sql"SELECT csrf FROM sessions WHERE digest = $key AND expires_at > $time".scalar_opt<str>()?
+        if found is .Some(token) {
+            if !read {
+                let input = req.header("X-CSRF-TOKEN") ?? form(req, "_token")?
+                if !std.crypto.ct_eq(token, input) { fail abort(419) }
+            }
+            ctx.csrf = token.clone()
+            ctx.session = key.clone()
+            ctx.user_id = sql"SELECT user_id FROM identities WHERE digest = $key".scalar_opt<i64>()?
+            return ""
+        }
+    }
+    if !read { fail abort(419) }
+    if signed_in { return "" }
+    let fresh = secret()?
+    ctx.session = fingerprint(fresh)
+    ctx.csrf = secret()?
+    let _ = sql"DELETE FROM sessions WHERE expires_at <= $time".exec()?
+    let _ = sql"INSERT INTO sessions(digest, csrf, expires_at) VALUES(${ctx.session}, ${ctx.csrf}, ${time + 7200})".exec()?
+    session_cookie(fresh, 7200)?
+}
+
+priv fn session_cookie(value: str, age: u64) -> str fails { http.Answered } {
+    http.Cookie.format("larablood_session", value, .{ secure: false, same_site: .Strict, max_age: .Some(age) }) ?? fail abort(500)
+}
+
+pub fn Context.put<T: std.Json>(ctx: Context, key: str, value: T) needs { sql.Db } fails { sql.Error } {
+    if ctx.session.is_empty() { fail sql.Error.Usage }
+    let encoded = std.json.encode(value)
+    let _ = sql"""
+        INSERT INTO session_values(digest, name, value) VALUES(${ctx.session}, $key, $encoded)
+        ON CONFLICT(digest, name) DO UPDATE SET value = excluded.value
+        """.exec()?
+}
+
+pub fn Context.get<T: std.Json>(ctx: Context, key: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let value = sql"SELECT value FROM session_values WHERE digest = ${ctx.session} AND name = $key".scalar_opt<str>()?
+    if value is .Some(data) { return .Some(std.json.decode<T>(data) ?? fail sql.Error.Decode) }
+    .None
+}
+
+@derive(sql.Row)
+priv struct Stored { value: str }
+
+pub fn Context.pull(ctx: Context, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let result = tx.returning_opt<Stored>(sql"DELETE FROM session_values WHERE digest = ${ctx.session} AND name = $key RETURNING value")?
+        let value: Option<str> = .None
+        if result is .Some(row) { value = .Some(std.json.decode<str>(row.value) ?? fail sql.Error.Decode) }
+        value
+    }?
+}
+
+@derive(sql.Row)
+priv struct Credential { id: i64, salt: str, password_hash: str }
+
+priv fn password_hash(password: str, salt: str) -> str fails { http.Answered } {
+    let params = std.crypto.Argon2Params.rfc9106_second()
+    let bytes = std.crypto.argon2(password, salt, b"", b"", params, 32) ?? fail abort(500)
+    std.enc.hex_str(bytes)
+}
+
+pub fn authenticate(ctx: Context, username: str, password: str, register_user: bool) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, http.Answered, std.os.Errno } {
+    if ctx.session.is_empty() || ctx.user_id.is_some() { fail abort(403) }
+    let name = std.text.ascii_lower_str(username.trim())
+    if name.len() < 3 || name.len() > 32 || password.len() > 256 || password.char_count() < 12 { fail abort(422) }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { fail abort(422) }
+    }
+    if !allow("auth:local", 10, 60)? { fail abort(429) }
+    let user: i64 = 0
+    let salt = secret()?
+    if !register_user {
+        let found = sql"SELECT id, salt, password_hash FROM users WHERE username = $name".query_opt<Credential>()?
+        let credential = found ?? Credential { id: 0, salt: salt.clone(), password_hash: "" }
+        let actual = password_hash(password, credential.salt)?
+        if !std.crypto.ct_eq(actual, credential.password_hash) || credential.id == 0 { fail abort(401) }
+        user = credential.id
+    }
+    let hash = if register_user { password_hash(password, salt)? } else { "" }
+    let sid = secret()?
+    let digest = fingerprint(sid)
+    let csrf = secret()?
+    let time = now()
+    sql.tx_write() { mut tx =>
+        if tx.exec(sql"DELETE FROM sessions WHERE digest = ${ctx.session} AND expires_at > $time")? != 1 { fail abort(419) }
+        if register_user {
+            let _ = tx.exec(sql"INSERT INTO users(username, salt, password_hash) VALUES($name, $salt, $hash)")?
+            user = tx.scalar<i64>(sql"SELECT id FROM users WHERE username = $name")?
+        }
+        let _ = tx.exec(sql"INSERT INTO sessions(digest, csrf, expires_at) VALUES($digest, $csrf, ${time + 7200})")?
+        let _ = tx.exec(sql"INSERT INTO identities(digest, user_id) VALUES($digest, $user)")?
+    }?
+    session_cookie(sid, 7200)?
+}
+
+pub fn logout(ctx: Context) -> str needs { sql.Db } fails { sql.Error, http.Answered } {
+    let _ = sql"DELETE FROM sessions WHERE digest = ${ctx.session}".exec()?
+    session_cookie("", 0)?
+}

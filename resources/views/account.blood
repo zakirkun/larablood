@@ -1,0 +1,35 @@
+namespace app
+
+priv fn login_form(name: str, token: str, signup: bool, username: str, error: str) -> html.Html {
+    let title = if signup { "Create account" } else { "Sign in" }
+    let autocomplete = if signup { "new-password" } else { "current-password" }
+    let other = if signup { html"<a href='/login'>Sign in instead</a>" } else { html"<a href='/register'>Create account</a>" }
+    layout(name, title, html"""
+        <p>Save tasks from the shared board to your own list.</p>
+        <p role="alert">$error</p>
+        <form class="account" method="post">${csrf(token)}
+        <label for="username">Username</label>
+        <input id="username" name="username" value="$username" autocomplete="username" required pattern="[a-zA-Z0-9_]{3,32}" aria-describedby="name-rule">
+        <small id="name-rule">3–32 letters, numbers or underscores. Use A–Z for letters.</small>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="$autocomplete" minlength="12" maxlength="256" required aria-describedby="password-rule">
+        <small id="password-rule">At least 12 characters, up to 256 bytes. Use a test password only.</small>
+        <button class="ts-button">$title</button></form>$other
+        """)
+}
+
+priv fn saved_tasks(name: str, token: str, username: str, tasks: Vec<Task>, message: str) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for task in tasks {
+        rows.push(html"""
+            <li><a href="/tasks/${task.id}/edit">${task.title}</a>
+            <form method="post" action="/saved/${task.id}/remove">${csrf(token)}
+            <button aria-label="Remove from list: ${task.title}">Remove</button></form></li>
+            """)
+    }
+    if rows.is_empty() { rows.push(html"<li class='empty'>Select a title on the board, then choose “Save to my list”.</li>") }
+    layout(name, "Saved tasks", html"""
+        <form method="post" action="/logout">${csrf(token)}<span>Signed in as $username</span><button>Sign out</button></form>
+        <p role="status">$message</p><ul>$rows</ul><p><a href="/">Back to board</a></p>
+        """)
+}

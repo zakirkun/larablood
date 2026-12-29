@@ -1,0 +1,66 @@
+namespace app
+
+priv fn layout(name: str, title: str, content: html.Html) -> html.Html {
+    html"""
+        <!doctype html><html lang="en"><head>
+        <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>$title · $name</title><link rel="stylesheet" href="/font.css"><link rel="stylesheet" href="/app.css">
+        </head><body><header><a href="/">$name</a><nav><a href="/saved">Saved tasks</a></nav></header>
+        <main><h1 class="ts-title">$title</h1>$content</main></body></html>
+        """
+}
+
+priv fn csrf(token: str) -> html.Html {
+    html"<input type='hidden' name='_token' value='$token'>"
+}
+
+priv fn entry(token: str, key: i64, value: str) -> html.Html {
+    let action = if key == 0 { "/tasks" } else { "/tasks/$key" }
+    let label = if key == 0 { "Add task" } else { "Save changes" }
+    html"""
+        <form class="entry" method="post" action="$action">${csrf(token)}
+        <input aria-label="Task title" required maxlength="120" name="title" value="$value" placeholder="What needs doing?">
+        <button class="ts-button">$label</button></form>
+        """
+}
+
+priv fn stage(token: str, label: str, tasks: Vec<Task>, count: i64, empty: str) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for task in tasks {
+        let action = "/tasks/${task.id}"
+        let change = if task.done { "Reopen" } else { "Complete" }
+        let state = if task.done { "0" } else { "1" }
+        rows.push(html"""
+            <li><a href="${action}/edit">${task.title}</a><form method="post" action="$action">
+            ${csrf(token)}<button name="done" value="$state" aria-label="$change: ${task.title}">$change</button></form></li>
+            """)
+    }
+    if rows.is_empty() { rows.push(html"<li class='empty'>$empty</li>") }
+    let note = if count > 50 { "Showing the 50 most recent tasks." } else { "" }
+    html"<section><h2>$label <span>$count</span></h2><ul>$rows</ul><small>$note</small></section>"
+}
+
+priv fn board(name: str, token: str, pending: Vec<Task>, closed: Vec<Task>, n: i64, m: i64) -> html.Html {
+    let open = stage(token, "To do", pending, n, "No open tasks. Add one above.")
+    let done = stage(token, "Completed", closed, m, "Completed tasks will appear here.")
+    layout(name, "Task board", html"""
+        ${entry(token, 0, "")}
+        <div class="work"><input id="closed" type="checkbox"><label for="closed">Show completed ($m)</label>
+        $open$done</div><p>Select a title to edit or delete the task.</p>
+        """)
+}
+
+priv fn editor(name: str, ctx: larablood.Context, key: i64, title: str, error: str) -> html.Html {
+    let token = ctx.csrf
+    let bookmark = if key == 0 { html.Html.empty() } else if ctx.user_id.is_some() {
+        html"<form method='post' action='/saved/$key'>${csrf(token)}<button>Save to my list</button></form>"
+    } else { html"<p><a href='/login'>Sign in</a> to save this task to your list.</p>" }
+    let remove = if key == 0 { html.Html.empty() } else {
+        html"""
+            <details><summary>Delete task</summary><form action="/tasks/$key/delete" method="post">
+            ${csrf(token)}<p>This will permanently delete the task.</p><button>Confirm deletion</button></form></details>
+            """
+    }
+    let heading = if key == 0 { "Add task" } else { "Edit task" }
+    layout(name, heading, html"<p role='alert'>$error</p>${entry(token, key, title)}<a href='/'>Back to board</a>$bookmark$remove")
+}

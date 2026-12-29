@@ -1,0 +1,74 @@
+namespace app
+
+@derive(std.Json)
+priv struct TaskInput { title: Option<str>, done: Option<bool> }
+
+priv fn api_task(action: Action, req: http.Request) -> http.Response
+    needs { sql.Db, larablood.Events } fails { sql.Error, http.Answered } {
+    match action {
+        .Index => {
+            let filter = larablood.query(req, "done")?
+            let done: Option<bool> = if filter.is_empty() { .None } else { .Some(http.param_bool(filter, 422)?) }
+            http.Response.json(200, Task.page(larablood.paginate(req)?, done)?)
+        },
+        .Store => {
+            let data = larablood.json<TaskInput>(req)?
+            let title = larablood.required("title", data.title ?? "", 120)?
+            let created = Task.create(title, data.done ?? false)?
+            http.Response.json(201, created).with_header("Location", "/api/tasks/${created.id}")
+        },
+        .Show => {
+            let task = Task.find(larablood.id(req)?)? ?? fail larablood.abort(404)
+            http.Response.json(200, task)
+        },
+        .Update => {
+            let key = larablood.id(req)?
+            let data = larablood.json<TaskInput>(req)?
+            if data.title.is_none() && (data.done.is_none() || req.method() == .Put) {
+                fail larablood.invalid("title", "Provide a task title or status.")
+            }
+            if req.method() == .Put && data.done.is_none() { fail larablood.invalid("done", "Task status is required.") }
+            let title: Option<str> = .None
+            if data.title is .Some(text) { title = .Some(larablood.required("title", text, 120)?) }
+            http.Response.json(200, Task.change(key, title, data.done)?)
+        },
+        .Destroy => {
+            Task.destroy(larablood.id(req)?)?
+            http.Response.no_content()
+        },
+        _ => fail larablood.abort(404),
+    }
+}
+
+priv fn web_task(action: Action, req: http.Request, ctx: larablood.Context, name: str) -> http.Response
+    needs { sql.Db, larablood.Events } fails { sql.Error, http.Answered } {
+    match action {
+        .Board => {
+            let pending = sql"SELECT * FROM tasks WHERE done = 0 ORDER BY id DESC LIMIT 50".query_as<Task>()?
+            let closed = sql"SELECT * FROM tasks WHERE done = 1 ORDER BY updated_at DESC, id DESC LIMIT 50".query_as<Task>()?
+            let n = sql"SELECT count(*) FROM tasks WHERE done = 0".scalar<i64>()?
+            let m = sql"SELECT count(*) FROM tasks WHERE done = 1".scalar<i64>()?
+            return http.Response.html(200, board(name, ctx.csrf, pending, closed, n, m))
+        },
+        .Edit => {
+            let task = Task.find(larablood.id(req)?)? ?? fail larablood.abort(404)
+            return http.Response.html(200, editor(name, ctx, task.id, task.title, ""))
+        },
+        .Add | .Save => {
+            let key: i64 = if action is .Add { 0 } else { larablood.id(req)? }
+            let state = larablood.form(req, "done")?
+            if key != 0 && !state.is_empty() {
+                let _ = Task.change(key, .None, .Some(http.param_bool(state, 422)?))?
+            } else {
+                let raw = larablood.form(req, "title")?
+                let title = larablood.required("title", raw, 120) ?? return http.Response.html(422,
+                    editor(name, ctx, key, raw, "Enter a single-line title of 1–120 characters."))
+                if key == 0 { let _ = Task.create(title)? }
+                else { let _ = Task.change(key, .Some(title), .None)? }
+            }
+        },
+        .Remove => { Task.destroy(larablood.id(req)?)? },
+        _ => fail larablood.abort(404),
+    }
+    larablood.redirect("/")
+}

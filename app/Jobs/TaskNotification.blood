@@ -1,0 +1,43 @@
+namespace app
+
+pub layer Listeners: larablood.Events needs { sql.Db, std.sys.Clock } {
+    fn publish(tx: sql.Tx, name: str, payload: str) fails { sql.Error } {
+        match name {
+            "task.created" | "task.updated" | "task.deleted" => larablood.enqueue(tx, name, payload)?,
+            _ => {},
+        }
+    }
+}
+
+priv fn notify(job: larablood.Job) needs { sql.Db } fails { sql.Error } {
+    match job.name {
+        "task.created" | "task.updated" | "task.deleted" => {
+            let id = std.json.decode<i64>(job.payload) ?? fail sql.Error.Decode
+            let _ = sql"INSERT INTO notifications(job_id, event, task_id) VALUES(${job.id}, ${job.name}, $id) ON CONFLICT(job_id) DO NOTHING".exec()?
+        },
+        _ => fail sql.Error.Usage,
+    }
+}
+
+pub fn work(once: bool) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let count: u64 = 0
+    loop {
+        let job = larablood.reserve()? ?? break
+        notify(job) catch { err => {
+            larablood.release(job, "$err")?
+            fail err
+        } }
+        larablood.complete(job)?
+        count += 1
+        if once { break }
+    }
+    count
+}
+
+@derive(sql.Row)
+priv struct Notification { event: str, task_id: i64, created_at: str }
+
+pub fn notifications() needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let rows = sql"SELECT event, task_id, created_at FROM notifications ORDER BY job_id DESC LIMIT 50".query_as<Notification>()?
+    for row in rows { std.sys.Stdio.write_out("${row.created_at}\t${row.event}\t#${row.task_id}\n")? }
+}

@@ -1,0 +1,11 @@
+namespace app
+
+pub fn seed() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let count: i64 = 0
+        for title in ["Explore routes with route:list", "Create a model with make:model", "Run the test suite with blood test"] {
+            count += tx.exec(sql"INSERT INTO tasks(title) SELECT $title WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE title = $title)")?
+        }
+        count
+    }?
+}

@@ -1,0 +1,48 @@
+namespace app
+
+priv fn account(action: Action, req: http.Request, ctx: larablood.Context, name: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { http.Answered, sql.Error, std.os.Errno } {
+    if action is .Login | .Register {
+        if ctx.user_id.is_some() { return larablood.redirect("/saved") }
+        let signup = action is .Register
+        if req.method() is .Get | .Head { return http.Response.html(200, login_form(name, ctx.csrf, signup, "", "")) }
+        let username = larablood.form(req, "username")?
+        let password = larablood.form(req, "password")?
+        let cookie = larablood.authenticate(ctx, username, password, signup) catch {
+            http.Answered { answer } => {
+                let message = match answer.status {
+                    401 => "Incorrect username or password.",
+                    422 => "Check the username and password requirements.",
+                    429 => "Too many attempts. Try again in a minute.",
+                    _ => return answer,
+                }
+                return http.Response.html(answer.status, login_form(name, ctx.csrf, signup, username, message))
+            },
+            sql.Error.UniqueViolation => return http.Response.html(409, login_form(name, ctx.csrf, signup, username, "This username is unavailable.")),
+            _ => ?,
+        }
+        return larablood.redirect("/saved").with_header("Set-Cookie", cookie)
+    }
+    let user = ctx.user_id ?? fail larablood.abort(403)
+    match action {
+        .Logout => return larablood.redirect("/").with_header("Set-Cookie", larablood.logout(ctx)?),
+        .Saved => {
+            let username = sql"SELECT username FROM users WHERE id = $user".scalar<str>()?
+            let tasks = sql"SELECT tasks.* FROM tasks JOIN bookmarks ON tasks.id = bookmarks.task_id WHERE bookmarks.user_id = $user ORDER BY tasks.id DESC".query_as<Task>()?
+            let message = ctx.pull("notice")? ?? ""
+            return http.Response.html(200, saved_tasks(name, ctx.csrf, username, tasks, message))
+        },
+        .Bookmark => {
+            let key = larablood.id(req)?
+            let _ = sql"INSERT INTO bookmarks(user_id, task_id) VALUES($user, $key) ON CONFLICT(user_id, task_id) DO NOTHING".exec()?
+            ctx.put("notice", "Task saved.")?
+        },
+        .Unbookmark => {
+            let key = larablood.id(req)?
+            if sql"DELETE FROM bookmarks WHERE user_id = $user AND task_id = $key".exec()? == 0 { fail larablood.abort(404) }
+            ctx.put("notice", "Removed from saved tasks.")?
+        },
+        _ => fail larablood.abort(404),
+    }
+    larablood.redirect("/saved")
+}

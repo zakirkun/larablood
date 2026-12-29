@@ -1,0 +1,172 @@
+namespace app
+
+priv fn body(answer: http.Response) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(answer.body.as_bytes())?
+}
+
+test "api resource authenticates validates paginates updates deletes and revokes" {
+    provide { std.sys.Host, sql.sqlite.Memory, Listeners, Web(routes(), "Demo"), larablood.Middleware(80) } {
+        let items = larablood.migrations()?
+        assert sql.migrate(items)? == items.len()
+        assert sql.migrate(items)? == 0
+        assert http.call(.Get, "/api/tasks").status == 401
+        let token = larablood.issue_token("tests")?
+        let h = "Authorization: Bearer $token\r\nContent-Type: application/json"
+        let endpoint = "/api/tasks"
+        assert http.call(.Get, "/api/tasks?page=0", h).status == 422
+        assert http.call(.Post, endpoint, h, "{").status == 422
+        assert http.call(.Post, endpoint, h, r#"{"title":" "}"#).status == 422
+        let result = http.call(.Post, endpoint, h, r#"{"title":"  Learn 'SQL'  ","id":90}"#)
+        assert result.status == 201
+        let task = std.json.decode<Task>(body(result)?)?
+        assert task.title == "Learn 'SQL'"
+        assert task.id == 1
+        assert !task.done
+        let uri = result.header("location") ?? ""
+        assert uri == "/api/tasks/1"
+        assert http.call(.Get, uri, h).status == 200
+        assert http.call(.Get, "/api/tasks/18446744073709551615", h).status == 404
+        let updated = http.call(.Patch, uri, h, r#"{"done":true}"#)
+        assert updated.status == 200
+        let page = std.json.decode<TaskPage>(body(http.call(.Get, "/api/tasks?done=1&per_page=1", h))?)?
+        assert page.total == 1 && page.data.len() == 1
+        assert page.data[0].done && page.data[0].title == task.title
+        assert http.call(.Put, uri, h, r#"{"title":"Revised"}"#).status == 422
+        assert http.call(.Put, uri, h, r#"{"title":"Revised","done":false}"#).status == 200
+        assert http.call(.Delete, uri, h).status == 204
+        assert http.call(.Delete, uri, h).status == 404
+        assert http.call(.Get, uri, h).status == 404
+        let _ = sql"DELETE FROM access_tokens".exec()?
+        assert http.call(.Get, endpoint, h).status == 401
+    }
+}
+
+test "web protects session and escapes title" {
+    provide { std.sys.Host, sql.sqlite.Memory, Listeners, Web(routes(), "Demo"), larablood.Middleware(80) } {
+        let _ = sql.migrate(larablood.migrations()?)?
+        let page = http.call(.Get, "/")
+        assert page.status == 200
+        let cookie = std.text.split_once(page.header("Set-Cookie") ?? "", ";")?.before
+        let token = sql"SELECT csrf FROM sessions".scalar<str>()?
+        let h = "Cookie: $cookie\r\nContent-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post, "/tasks", h, "title=A").status == 419
+        assert http.call(.Post, "/tasks", h, "_token=wrong&title=A").status == 419
+        let post = "_token=$token&title=%3Cscript%3E"
+        assert http.call(.Post, "/tasks", "$h\r\nOrigin: http://example.org", post).status == 403
+        assert http.call(.Post, "/tasks", h, post).status == 303
+        let html_text = body(http.call(.Get, "/", h))?
+        assert html_text.contains("&lt;script&gt;")
+        assert !html_text.contains("<script>")
+        assert http.call(.Get, "/tasks/1/edit", h).status == 200
+        assert http.call(.Get, "/does-not-exist").status == 404
+        assert http.call(.Post, "/up").status == 405
+        assert http.call(.Head, "/up").status == 200
+        assert http.call(.Get, "/up", "Host: other.test").status == 403
+    }
+}
+
+test "named routes encode parameters and reject duplicate names" {
+    let table = routes()
+    let spec = std.json.Value.parse(larablood.openapi(table)?)?
+    let item = spec.get("paths")?.get("/api/tasks/{id}")?
+    assert item.get("parameters")?.at(0)?.get("name")?.as_str() == .Some("id")
+    assert item.get("delete")?.get("responses")?.get("204")?.is_object()
+    assert spec.get("security")?.at(0)?.get("bearerAuth")?.len() == 0
+    assert larablood.url(table, "tasks.edit", ["a b"])? == "/tasks/a%20b/edit"
+    assert (try larablood.url(table, "tasks.edit", ["../x"])).is_err()
+    assert (try larablood.url(table, "tasks.edit")).is_err()
+    table.push(larablood.route(.Get, "/other", "health", Action.Health))
+    let b = http.RouterBuilder.new()
+    assert (try larablood.register(table, mut b)).is_err()
+}
+
+test "documented OpenAPI operations match the application route table" {
+    provide { std.sys.Host } {
+        let docs = std.json.Value.parse(std.sys.Fs.read_text("docs/openapi.json")?)?
+        let table = routes()
+        let exported = std.json.Value.parse(larablood.openapi(table)?)?
+        assert docs.get("info")?.get("version")? == exported.get("info")?.get("version")?
+        assert docs.get("security")? == exported.get("security")?
+        let paths = docs.get("paths")?
+        assert paths.len() == exported.get("paths")?.len()
+        for r in table {
+            if r.group != .Api { continue }
+            let method = std.text.ascii_lower_str(http.method_name(r.method))
+            let op = paths.get(r.path)?.get(method)?
+            let live = exported.get("paths")?.get(r.path)?.get(method)?
+            assert op.get("operationId")? == live.get("operationId")?
+            assert op.get("responses")?.get("${r.status}")?.is_object()
+        }
+    }
+}
+
+test "API quotas reset at the next minute and tokens expire after one day" {
+    provide { std.sys.Host } {
+        let items = larablood.migrations()?
+        provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory, Listeners, Web(routes(), "Demo"), larablood.Middleware(80) } {
+            let _ = sql.migrate(items)?
+            let h = "Authorization: Bearer ${larablood.issue_token("quota")?}"
+            for _ in 0..60 { assert larablood.allow("token:1", 60, 60)? }
+            let limited = http.call(.Get, "/api/tasks", h)
+            assert limited.status == 429 && limited.header("Retry-After") == .Some("60")
+            std.sys.Clock.Test.advance(std.time.seconds(60))
+            assert http.call(.Get, "/api/tasks", h).status == 200
+            assert http.call(.Post, "/api/tasks", h, "{}").status == 415
+            std.sys.Clock.Test.advance(std.time.seconds(86340))
+            assert http.call(.Get, "/api/tasks", h).status == 401
+        }
+    }
+}
+
+test "migrations seeding checksums and rollback" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let items = larablood.migrations()?
+        let _ = sql.migrate(items)?
+        assert seed()? == 3
+        assert seed()? == 0
+        assert larablood.applied(items[0])?
+        let last = items.len() - 1
+        assert larablood.rollback(items)? == items[last].name
+        assert !larablood.applied(items[last])?
+        assert sql.migrate(items)? == 1
+        for i in 0..items.len() {
+            assert larablood.rollback(items)? == items[last - i].name
+        }
+        assert sql.migrate(items)? == items.len()
+        items[0].up.push("\n-- change")
+        assert (try sql.migrate(items)).is_err()
+    }
+}
+
+test "web account rotates session scopes bookmarks and signs out" {
+    provide { std.sys.Host, sql.sqlite.Memory, Listeners, Web(routes(), "Demo"), larablood.Middleware(80) } {
+        let _ = sql.migrate(larablood.migrations()?)?
+        let _ = seed()?
+        assert http.call(.Get, "/saved").header("Location") == .Some("/login")
+        assert sql"SELECT count(*) FROM sessions".scalar<i64>()? == 0
+        let page = http.call(.Get, "/register")
+        let guest = std.text.split_once(page.header("Set-Cookie") ?? "", ";")?.before
+        let token = sql"SELECT csrf FROM sessions".scalar<str>()?
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        let h = "Cookie: $guest\r\n$form"
+        let credentials = "username=demo&password=local-testing-only"
+        assert http.call(.Post, "/register", h, "_token=$token&username=bad&password=short").status == 422
+        let result = http.call(.Post, "/register", h, "_token=$token&$credentials")
+        assert result.status == 303
+        let cookie = std.text.split_once(result.header("Set-Cookie") ?? "", ";")?.before
+        assert cookie != guest
+        assert http.call(.Post, "/saved/1", h, "_token=$token").status == 419
+        let auth = "Cookie: $cookie\r\n$form"
+        let csrf = sql"SELECT csrf FROM sessions JOIN identities USING(digest)".scalar<str>()?
+        assert http.call(.Post, "/saved/1", auth, "_token=$csrf").status == 303
+        let saved = body(http.call(.Get, "/saved", auth))?
+        assert saved.contains("Task saved.") && saved.contains("Explore routes")
+        assert !body(http.call(.Get, "/saved", auth))?.contains("Task saved.")
+        assert http.call(.Post, "/logout", auth, "_token=$csrf").status == 303
+        assert http.call(.Get, "/saved", auth).status == 303
+        let login = http.call(.Get, "/login")
+        let fresh = std.text.split_once(login.header("Set-Cookie") ?? "", ";")?.before
+        let nonce = sql"SELECT csrf FROM sessions".scalar<str>()?
+        assert http.call(.Post, "/login", "Cookie: $fresh\r\n$form", "_token=$nonce&$credentials").status == 303
+    }
+}

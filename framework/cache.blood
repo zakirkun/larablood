@@ -1,0 +1,52 @@
+namespace larablood
+
+pub fn cache_put<T: std.Json>(key: str, value: T, seconds: u32) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let expiry = now() + seconds.to_i64()
+    let data = std.json.encode(value)
+    let _ = sql"INSERT INTO cache_entries(name, value, expires_at) VALUES($key, $data, $expiry) ON CONFLICT(name) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at".exec()?
+}
+
+pub fn cache_get<T: std.Json>(key: str) -> Option<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let found = sql"SELECT value FROM cache_entries WHERE name = $key AND expires_at > ${now()}".scalar_opt<str>()?
+    if found is .Some(data) { return .Some(std.json.decode<T>(data) ?? fail sql.Error.Decode) }
+    .None
+}
+
+pub fn cache_forget(key: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM cache_entries WHERE name = $key".exec()? == 1
+}
+
+// The counter also gates scheduled work. Clearing cached values must never reset quotas.
+@derive(sql.Row, Copy)
+priv struct Counter { hits: i64 }
+
+pub fn allow(key: str, limit: u32, seconds: u32) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if seconds == 0 || limit == 0 { fail sql.Error.Usage }
+    let time = now()
+    let expiry = time - time % seconds.to_i64() + seconds.to_i64()
+    let result = sql"""
+        INSERT INTO rate_limits(name, hits, expires_at) VALUES($key, 1, $expiry)
+        ON CONFLICT(name) DO UPDATE SET
+            hits = CASE WHEN expires_at = $expiry THEN hits + 1 ELSE 1 END,
+            expires_at = $expiry
+        RETURNING hits
+        """.returning_one<Counter>()?
+    result.hits <= limit.to_i64()
+}
+
+pub fn every(name: str, seconds: u32, run: (sql.Tx) -> () fails E) -> bool
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, E } {
+    sql.tx_write() { mut tx =>
+        let due = provide { sql.InTx(tx.id()) } { allow("schedule:$name", 1, seconds)? }
+        if due { run(tx)? }
+        due
+    }?
+}
+
+pub fn prune(tx: sql.Tx) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let time = now()
+    let _ = tx.exec(sql"DELETE FROM sessions WHERE expires_at <= $time")?
+    let _ = tx.exec(sql"DELETE FROM access_tokens WHERE expires_at <= $time")?
+    let _ = tx.exec(sql"DELETE FROM cache_entries WHERE expires_at <= $time")?
+    let _ = tx.exec(sql"DELETE FROM rate_limits WHERE expires_at <= $time")?
+}

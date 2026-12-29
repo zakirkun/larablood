@@ -1,0 +1,97 @@
+namespace larablood
+
+priv fn create(dir: str, file: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/$file"
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, body)?
+    path
+}
+
+pub fn generate(command: str, name: str) -> str needs { std.sys.Fs }
+    fails { Usage, std.sys.IoError, std.Malformed } {
+    if name.is_empty() || name.len() > 64 || !std.text.is_ascii_alpha(name.byte(0)) {
+        fail Usage { message: "Use 1–64 characters starting with an ASCII letter." }
+    }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { fail Usage { message: "Use only ASCII letters, digits and underscores." } }
+    }
+    let snake = std.text.camel_case(name, '_')
+    let reserved: Vec<str> = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+    if reserved.contains(std.text.ascii_lower_str(name)) { fail Usage { message: "Reserved OS filename." } }
+    if command == "make:migration" {
+        if !snake.starts_with("create_") || snake.len() <= 7 || !std.text.is_ascii_alpha(snake.byte(7)) { fail Usage { message: "Use make:migration create_posts." } }
+        let table = snake[7..]
+        let version: i64 = 1
+        for m in migrations()? {
+            if m.name.ends_with("_$snake.sql") || m.version == std.i64.MAX { fail Usage { message: "Migration already exists or version limit reached." } }
+            version = m.version + 1
+        }
+        let prefix = if version < 10 { "00$version" } else if version < 100 { "0$version" } else { "$version" }
+        let _ = create(MIGRATIONS, "${prefix}_$snake.down.sql", "DROP TABLE \"$table\";\n")?
+        return create(MIGRATIONS, "${prefix}_$snake.sql", "CREATE TABLE \"$table\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);\n")?
+    }
+    if !std.text.is_ascii_upper(name.byte(0)) { fail Usage { message: "Use PascalCase, e.g. Post." } }
+    match command {
+        "make:model" => create("app/Models", "$name.blood", """
+            namespace app
+
+            @derive(sql.Table, std.Json)
+            @sql.Table(name: "${snake}s")
+            pub struct $name { pub id: i64, pub name: str }
+
+            """)?,
+        "make:controller" => {
+            let class = if name.ends_with("Controller") { name.clone() } else { "${name}Controller" }
+            create("app/Http/Controllers", "$class.blood", """
+                namespace app
+
+                pub struct $class {}
+
+                pub fn $class.index(req: http.Request) -> http.Response {
+                    http.Response.json(200, req.pattern)
+                }
+
+                """)?
+        },
+        "make:view" => create("resources/views", "$snake.blood", """
+            namespace app
+
+            pub fn ${snake}_view(title: str) -> html.Html {
+                html"<h1>$$title</h1>"
+            }
+
+            """)?,
+        "make:middleware" => create("app/Http/Middleware", "$name.blood", """
+            namespace app
+
+            pub layer $name: http.App needs { http.App } {
+                fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+                fn handle(mut req: http.Request) -> http.Response {
+                    http.App.handle(mut req).with_header("X-$name", "1")
+                }
+            }
+
+            """)?,
+        "make:seeder" => create("database/seeders", "${name}Seeder.blood", """
+            namespace app
+
+            pub fn seed_$snake() -> i64 needs { sql.Db } fails { sql.Error } {
+                sql"INSERT INTO ${snake}s(name) VALUES('$name')".exec()?
+            }
+
+            """)?,
+        "make:test" => create("tests", "${snake}_tests.blood", """
+            namespace app
+
+            test "$name routes compile" {
+                let b = http.RouterBuilder.new()
+                larablood.register(routes(), mut b)?
+                let _ = b.compile()?
+            }
+
+            """)?,
+        _ => fail Usage { message: "Unknown generator. Run list for help." },
+    }
+}

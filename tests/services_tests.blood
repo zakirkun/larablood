@@ -1,0 +1,71 @@
+namespace app
+
+test "cache and rate limits expire and schedule runs once per UTC hour" {
+    provide { std.sys.Host } {
+        let items = larablood.migrations()?
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+            let _ = sql.migrate(items)?
+            larablood.cache_put("user", "first", 1)?
+            larablood.cache_put("user", "second", 10)?
+            assert larablood.cache_get<str>("user")? == .Some("second")
+            assert larablood.allow("test", 2, 10)?
+            assert larablood.allow("test", 2, 10)?
+            assert !larablood.allow("test", 2, 10)?
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            assert larablood.allow("test", 2, 10)?
+            assert larablood.cache_get<str>("user")?.is_none()
+            assert larablood.every("prune", 3600, { tx => larablood.prune(tx)? })?
+            assert !larablood.cache_forget("user")?
+            assert !larablood.every("prune", 3600, { tx => larablood.prune(tx)? })?
+            std.sys.Clock.Test.advance(std.time.seconds(3590))
+            assert larablood.every("prune", 3600, { tx => larablood.prune(tx)? })?
+        }
+    }
+}
+
+test "task events are transactional and notifications are idempotent on redelivery" {
+    provide { std.sys.Host } {
+        let items = larablood.migrations()?
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, Listeners } {
+            let _ = sql.migrate(items)?
+            let task = Task.create("Inbox")?
+            let first = larablood.reserve()? ?? fail sql.Error.NotFound
+            assert first.name == "task.created"
+            assert larablood.reserve()?.is_none()
+            notify(first)?
+            std.sys.Clock.Test.advance(std.time.seconds(60))
+            let second = larablood.reserve()? ?? fail sql.Error.NotFound
+            assert (try larablood.complete(first)).is_err()
+            notify(second)?
+            larablood.complete(second)?
+            let _ = Task.change(task.id, .None, .Some(true))?
+            Task.destroy(task.id)?
+            assert work(true)? == 1
+            assert work(false)? == 1
+            assert work(false)? == 0
+            assert sql"SELECT count(*) FROM notifications".scalar<i64>()? == 3
+            let _ = sql"DROP TABLE jobs".exec()?
+            assert (try Task.create("Roll this back")).is_err()
+            assert sql"SELECT count(*) FROM tasks".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "delayed jobs fail after three attempts and can be retried" {
+    provide { std.sys.Host } {
+        let items = larablood.migrations()?
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+            let _ = sql.migrate(items)?
+            sql.tx_write() { mut tx => larablood.enqueue(tx, "unregistered", "{}", 30)? }?
+            for _ in 0..3 {
+                assert work(false)? == 0
+                std.sys.Clock.Test.advance(std.time.seconds(30))
+                assert (try work(false)).is_err()
+            }
+            assert sql"SELECT count(*) FROM jobs WHERE failed_at IS NOT NULL".scalar<i64>()? == 1
+            larablood.retry_job(1)?
+            let job = larablood.reserve()? ?? fail sql.Error.NotFound
+            assert job.attempts == 0
+        }
+    }
+}

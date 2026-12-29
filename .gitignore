@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/larablood
+/.taste-skill/
+/artisan
+.env
+/storage/*
+*.sqlite
+*.sqlite-*

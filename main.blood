@@ -1,0 +1,69 @@
+namespace app
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            run(args)?
+        } catch {
+            larablood.Usage { message } => { std.sys.Stdio.eprintln(message); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("I/O: $path ($kind)"); 1 },
+            std.Malformed { at } => { std.sys.Stdio.eprintln("Invalid UTF-8 at byte $at."); 1 },
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("OS random source unavailable."); 1 },
+            sql.Error.Busy => { std.sys.Stdio.eprintln("Database locked. Stop the local server before running database commands."); 1 },
+            sql.Error.NotFound => { std.sys.Stdio.eprintln("Record not found."); 1 },
+            e => { std.sys.Stdio.eprintln("Command failed: $e"); 1 },
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { larablood.Usage, std.sys.IoError, std.Malformed, sql.Error, std.os.Errno } {
+    let command = args.get_cloned(0) ?? "list"
+    let arg = args.get_cloned(1) ?? ""
+    if args.len() > 2 { fail larablood.Usage { message: "Too many arguments. Run list for help." } }
+    let table = routes()
+    if larablood.console(table.view_of(), command, arg)? is .Some(code) { return code }
+    let commands: Vec<str> = ["serve", "migrate", "migrate:status", "migrate:rollback", "db:seed", "token:create", "token:revoke",
+        "cache:clear", "queue:work", "queue:failed", "queue:retry", "schedule:run", "notifications:list"]
+    if !commands.contains(command) {
+        fail larablood.Usage { message: "Unknown command: $command. Run list for help." }
+    }
+    let settings = larablood.settings() ?? fail larablood.Usage { message: "Invalid settings. Check .env and environment variables." }
+    let port = if command == "serve" && !arg.is_empty() { larablood.port_number(arg)? } else { settings.port }
+    if port == 0 || settings.database.trim().is_empty() { fail larablood.Usage { message: "Check APP_PORT and DB_DATABASE." } }
+    std.sys.Fs.make_dir_all("storage")?
+    provide { sql.sqlite.Open(settings.database, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        match command {
+            "serve" => {
+                for m in larablood.migrations()? {
+                    if !larablood.applied(m)? { fail larablood.Usage { message: "Pending migration: ${m.name}. Run migrate first." } }
+                }
+                provide { Listeners, Web(move table, settings.name), larablood.Middleware(port) } {
+                    let listener = http.listen(port)?
+                    defer std.sys.Net.close(move listener)?
+                    std.sys.Stdio.eprintln("${settings.name}: http://127.0.0.1:$port")
+                    let options = http.ServeOptions { config: .{ max_body: 65_536 } }
+                    http.serve_on(listener, options, { _ => .Continue }) catch {
+                        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                        conflict => fail larablood.Usage { message: "Route conflict: $conflict" },
+                    }
+                }
+            },
+            "db:seed" => { std.sys.Stdio.write_out("Tasks added: ${seed()?}\n")? },
+            "queue:work" => {
+                if !arg.is_empty() && arg != "--once" { fail larablood.Usage { message: "Use queue:work [--once]." } }
+                std.sys.Stdio.write_out("Jobs completed: ${work(arg == "--once")?}\n")?
+            },
+            "notifications:list" => notifications()?,
+            "schedule:run" => {
+                let ran = larablood.every("prune", 3600) { tx => larablood.prune(tx)? }?
+                std.sys.Stdio.write_out("Pruned expired records: $ran\n")?
+            },
+            _ => larablood.database_command(command, arg)?,
+        }
+    }
+    0
+}

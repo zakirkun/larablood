@@ -1,0 +1,55 @@
+namespace larablood
+
+pub service Events {
+    fn publish(tx: sql.Tx, name: str, payload: str) fails { sql.Error }
+}
+
+pub fn event<T: std.Json>(tx: sql.Tx, name: str, value: T) needs { Events } fails { sql.Error } {
+    Events.publish(tx, name, std.json.encode(value))?
+}
+
+pub fn enqueue(tx: sql.Tx, name: str, payload: str, delay: u32 = 0) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO jobs(name, payload, available_at) VALUES($name, $payload, ${now() + delay.to_i64()})")?
+}
+
+@derive(sql.Row)
+pub struct Job { pub id: i64, pub name: str, pub payload: str, pub attempts: i64, pub revision: i64 }
+
+pub fn reserve() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let time = now()
+    sql"""
+        UPDATE jobs SET revision = revision + 1, available_at = ${time + 60}
+        WHERE id = (SELECT id FROM jobs WHERE failed_at IS NULL AND available_at <= $time ORDER BY available_at, id LIMIT 1)
+        RETURNING id, name, payload, attempts, revision
+        """.returning_opt<Job>()?
+}
+
+pub fn complete(job: Job) needs { sql.Db } fails { sql.Error } {
+    let count = sql"DELETE FROM jobs WHERE id = ${job.id} AND revision = ${job.revision}".exec()?
+    if count != 1 { fail sql.Error.Transaction }
+}
+
+pub fn release(job: Job, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let time = now()
+    let failed: Option<i64> = if job.attempts >= 2 { .Some(time) } else { .None }
+    let count = sql"""
+        UPDATE jobs SET attempts = attempts + 1, revision = revision + 1, available_at = ${time + 30},
+            failed_at = $failed, last_error = $reason
+        WHERE id = ${job.id} AND revision = ${job.revision}
+        """.exec()?
+    if count != 1 { fail sql.Error.Transaction }
+}
+
+pub fn retry_job(id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let count = sql"UPDATE jobs SET attempts = 0, failed_at = NULL, last_error = NULL, available_at = ${now()} WHERE id = $id AND failed_at IS NOT NULL".exec()?
+    if count != 1 { fail sql.Error.NotFound }
+}
+
+@derive(sql.Row)
+priv struct FailedJob { id: i64, name: str, last_error: str }
+
+pub fn failed_jobs() needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let rows = sql"SELECT id, name, last_error FROM jobs WHERE failed_at IS NOT NULL ORDER BY id".query_as<FailedJob>()?
+    for row in rows { std.sys.Stdio.write_out("${row.id}\t${row.name}\t${row.last_error}\n")? }
+    std.sys.Stdio.write_out("Failed jobs: ${rows.len()}\n")?
+}

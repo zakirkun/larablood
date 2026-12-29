@@ -1,0 +1,142 @@
+namespace larablood
+
+@derive(Copy, Eq, Show)
+pub enum Group { Web, Auth, Api, Public }
+
+pub struct Route<A> {
+    pub method: http.Method,
+    pub path: str,
+    pub name: str,
+    pub action: A,
+    pub group: Group = .Web,
+    pub status: u16 = 200,
+}
+
+pub struct Context {
+    pub name: str,
+    pub csrf: str = "",
+    session: str = "",
+    pub user_id: Option<i64> = .None,
+    pub token_id: Option<i64> = .None,
+}
+
+pub fn route<A: Copy>(method: http.Method, path: str, name: str, action: A,
+    group: Group = .Web, status: u16 = 200) -> Route<A> {
+    Route { method, path: path.clone(), name: name.clone(), action, group, status }
+}
+
+pub fn api_resource<A: Copy>(mut routes: Vec<Route<A>>, path: str, name: str,
+    index: A, store: A, show: A, update: A, destroy: A) {
+    let item = "$path/{id}"
+    routes.push(route(.Get, path, "$name.index", index, .Api))
+    routes.push(route(.Post, path, "$name.store", store, .Api, 201))
+    routes.push(route(.Get, item, "$name.show", show, .Api))
+    routes.push(route(.Put, item, "$name.update", update, .Api))
+    routes.push(route(.Patch, item, "$name.patch", update, .Api))
+    routes.push(route(.Delete, item, "$name.destroy", destroy, .Api, 204))
+}
+
+pub fn register<A>(routes: [Route<A>], mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let names: Set<str> = Set.new()
+    for i in 0..routes.len() {
+        if routes[i].name.is_empty() || !names.insert(routes[i].name.clone()) {
+            fail http.RouteConflict.InvalidPattern { index: i, path: routes[i].path.clone(), reason: "empty or duplicate route name" }
+        }
+        b.add(routes[i].method, routes[i].path, i.to_u32())?
+    }
+}
+
+pub fn url<A>(routes: [Route<A>], name: str, params: [str] = []) -> str fails { NotFound } {
+    for r in routes {
+        if r.name != name { continue }
+        let out: str = ""
+        let at: u64 = 0
+        let i: u64 = 0
+        while at < r.path.len() {
+            let start = r.path.find_from("{", at) ?? r.path.len()
+            out.push(r.path[at..start])
+            if start == r.path.len() { break }
+            if i >= params.len() || params[i].is_empty() || params[i].contains("/") || params[i] == "." || params[i] == ".." { fail NotFound {} }
+            std.url.encode_component(mut out, params[i])
+            at = r.path.find_from("}", start)? + 1
+            i += 1
+        }
+        if i != params.len() { fail NotFound {} }
+        return out
+    }
+    fail NotFound {}
+}
+
+pub fn openapi<A>(routes: [Route<A>]) -> str fails { std.json.Bad } {
+    let endpoints: Vec<http.Endpoint> = []
+    for r in routes {
+        if r.group == .Api { endpoints.push(http.route_summary(r.method, r.path, r.name).with_status(r.status)) }
+    }
+    let raw = http.openapi(endpoints)
+    let spec = std.json.decode<Map<str, std.json.Value>>(raw)?
+    let paths = std.json.Cursor.new(raw).field("paths")?.decode<Map<str, Map<str, std.json.Value>>>()?
+    for path in paths.keys() {
+        let parameters: Vec<std.json.Value> = []
+        for segment in path.split("/") {
+            if !segment.starts_with("{") || !segment.ends_with("}") { continue }
+            let name = std.json.encode(segment[1..segment.len() - 1])
+            parameters.push(std.json.Value.parse("{\"name\":$name,\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}")?)
+        }
+        if parameters.is_empty() { continue }
+        let item = paths.get_cloned(path) ?? continue
+        item.insert("parameters", std.json.Value.parse(std.json.encode(parameters))?)
+        paths.insert(path.clone(), move item)
+    }
+    spec.insert("info", std.json.Value.parse(r#"{"title":"LaraBlood API","version":"0.1.0"}"#)?)
+    spec.insert("paths", std.json.Value.parse(std.json.encode(paths))?)
+    spec.insert("components", std.json.Value.parse(r#"{"securitySchemes":{"bearerAuth":{"type":"http","scheme":"bearer"}}}"#)?)
+    spec.insert("security", std.json.Value.parse(r#"[{"bearerAuth":[]}]"#)?)
+    std.json.encode_pretty(spec)
+}
+
+pub fn db_error(err: sql.Error) -> http.Response needs { std.sys.Stdio } {
+    match err {
+        .NotFound => http.Response.status(404),
+        .UniqueViolation | .ForeignKeyViolation | .Constraint => http.Response.status(409),
+        .Busy | .Timeout => http.Response.status(503).with_header("Retry-After", "1"),
+        _ => {
+            std.sys.Stdio.eprintln("Database: $err")
+            http.Response.status(500)
+        },
+    }
+}
+
+pub fn handle<A>(routes: [Route<A>], req: http.Request,
+    call: (A, Context) -> http.Response) -> http.Response
+    needs { std.sys.Stdio, sql.Db, std.sys.Clock, std.sys.Random } {
+    if http.unmatched_response(req) is .Some(answer) { return answer }
+    let i = req.route_id.to_u64()
+    if i >= routes.len() { return http.Response.status(500) }
+    let ctx = Context { name: routes[i].name.clone() }
+    let cookie = ""
+    try {
+        match routes[i].group {
+            .Web | .Auth => {
+                cookie = start_session(req, mut ctx, routes[i].group == .Auth)?
+                if routes[i].group == .Auth && ctx.user_id.is_none() {
+                    return redirect("/login")
+                }
+            },
+            .Api => {
+                let key = authorize(req)?
+                if !allow("token:$key", 60, 60)? {
+                    return http.Response.status(429).with_header("Retry-After", "${60 - now() % 60}")
+                }
+                ctx.token_id = .Some(key)
+            },
+            .Public => {},
+        }
+    } catch {
+        http.Answered { answer } => return answer,
+        std.os.Errno { .. } => return http.Response.status(500),
+        e => return db_error(e),
+    }
+    let answer = call(routes[i].action, ctx)
+    if !cookie.is_empty() { return answer.with_added_header("Set-Cookie", cookie) }
+    answer
+}

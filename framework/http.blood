@@ -1,0 +1,104 @@
+namespace larablood
+
+pub fn abort(status: u16) -> http.Answered {
+    http.Answered { answer: http.Response.status(status) }
+}
+
+pub fn redirect(path: str) -> http.Response {
+    let url = html.Url.parse_local(path) ?? return http.Response.status(400)
+    http.Response.empty(303).with_header("Location", url.into_str())
+}
+
+pub fn id(req: http.Request, slot: u64 = 0) -> i64 fails { http.Answered } {
+    let value = std.num.parse_i64(req.param(slot) ?? "") ?? fail abort(404)
+    if value <= 0 { fail abort(404) }
+    value
+}
+
+pub fn query(req: http.Request, key: str, fallback: str = "") -> str fails { http.Answered } {
+    let raw = std.text.from_utf8_slice(req.query()) ?? fail abort(400)
+    field(raw, key, fallback)?
+}
+
+priv fn field(raw: str, key: str, fallback: str) -> str fails { http.Answered } {
+    std.url.query_param(raw, key) catch {
+        NotFound {} => fallback.clone(),
+        std.Malformed { .. } => fail abort(400),
+    }
+}
+
+priv fn media_type(req: http.Request) -> str {
+    let value = req.header("Content-Type") ?? ""
+    std.text.ascii_lower_str(value[..value.find(";") ?? value.len()].trim())
+}
+
+pub fn form(req: http.Request, key: str, fallback: str = "") -> str fails { http.Answered } {
+    if media_type(req) != "application/x-www-form-urlencoded" { fail abort(415) }
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? fail abort(400)
+    field(raw, key, fallback)?
+}
+
+pub fn json<T: std.Json>(req: http.Request) -> T fails { http.Answered } {
+    if media_type(req) != "application/json" { fail abort(415) }
+    req.json<T>()?
+}
+
+pub fn invalid(key: str, message: str) -> http.Answered {
+    let errors: Map<str, Vec<str>> = Map.new()
+    errors.insert(key.clone(), [message.clone()])
+    http.Answered { answer: http.Response.json(422, Validation { message: message.clone(), errors }) }
+}
+
+@derive(std.Json)
+priv struct Validation { message: str, errors: Map<str, Vec<str>> }
+
+pub fn required(key: str, value: str, max: u64) -> str fails { http.Answered } {
+    let s = value.trim()
+    if s.is_empty() { fail invalid(key, "The $key field is required.") }
+    let n: u64 = 0
+    for c in s.chars() {
+        n += 1
+        if c < 32 || c == 127 { fail invalid(key, "Control characters are not allowed.") }
+        if n > max { fail invalid(key, "The $key field may contain up to $max characters.") }
+    }
+    s
+}
+
+@derive(Copy)
+pub struct Page { pub number: i64, pub size: i64, pub offset: i64 }
+
+pub fn paginate(req: http.Request) -> Page fails { http.Answered } {
+    let number = std.num.parse_i64(query(req, "page", "1")?) ?? 0
+    let size = std.num.parse_i64(query(req, "per_page", "15")?) ?? 0
+    if number < 1 || number > 1_000_000 { fail invalid("page", "Page number out of range.") }
+    if size < 1 || size > 100 { fail invalid("per_page", "Choose between 1 and 100 items.") }
+    Page { number, size, offset: (number - 1) * size }
+}
+
+pub layer Middleware(port: u16): http.App needs { http.App, std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let host = req.header("Host") ?? ""
+        let origin = req.header("Origin") ?? "http://$host"
+        let local = host == "localhost:$port" || host == "127.0.0.1:$port" || (port == 80 && (host == "localhost" || host == "127.0.0.1"))
+        let result = if !local || origin != "http://$host" {
+            http.Response.status(403)
+        } else if std.sys.Fs.exists("storage/down") ?? true {
+            http.Response.status(503).with_header("Retry-After", "60")
+        } else if req.body_bytes().len() > 65_536 {
+            http.Response.status(413)
+        } else {
+            http.App.handle(mut req)
+        }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if path.starts_with("/api/") { result = result.into_json_error() }
+        std.sys.Stdio.eprintln("${http.method_name(req.method())} ${req.pattern} ${result.status}")
+        result.with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Content-Security-Policy", "default-src 'self'; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+            .with_header("Referrer-Policy", "same-origin")
+            .with_header("Cache-Control", "no-store")
+    }
+}

@@ -1,0 +1,25 @@
+namespace larablood
+
+test "make commands reject traversal and never overwrite source" {
+    provide { std.sys.MemFs } {
+        let path = generate("make:model", "Story")?
+        assert path == "app/Models/Story.blood"
+        assert std.sys.Fs.read_text(path)?.contains("struct Story")
+        std.sys.write_text(path, "edited")?
+        let duplicate = generate("make:model", "Story") ?? ""
+        assert duplicate.is_empty()
+        assert std.sys.Fs.read_text(path)? == "edited"
+        let unsafe_name = generate("make:controller", "../Oops") ?? ""
+        assert unsafe_name.is_empty()
+        assert (try port_number("--port=70000")).is_err()
+    }
+}
+
+test "system environment overrides dotenv" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text(".env", "APP_PORT=9000\nAPP_NAME=Demo\n")?
+        std.sys.Env.Test.set("APP_PORT", "9001")
+        let cfg = settings()?
+        assert cfg.port == 9001 && cfg.name == "Demo"
+    }
+}

@@ -1,0 +1,134 @@
+namespace larablood
+
+pub struct Usage { pub message: str }
+
+priv const HELP: str = """
+    LaraBlood 0.1.0 · blood run app.main -- <command>
+      list, help                  Show available commands
+      about                       Show active settings
+      serve [--port=8000]         Start the local server at 127.0.0.1
+      route:list                  List registered routes
+      openapi                     Print API routes as OpenAPI JSON
+      migrate                     Apply pending migrations
+      migrate:status              Check versions and verify checksums
+      migrate:rollback --force    Roll back the latest version
+      db:seed                     Insert sample data
+      make:model Post             Create a sql.Table model
+      make:controller Post        Create an HTTP controller
+      make:view Post              Create an HTML view
+      make:migration create_posts Create a table migration
+      make:seeder Post            Create a database seeder
+      make:middleware Audit       Create an HTTP layer
+      make:test Post              Create a route test
+      token:create NAME           Issue a 24-hour API token
+      token:revoke NAME           Revoke an API token
+      cache:clear                 Remove cached values
+      queue:work [--once]         Process available jobs and exit
+      queue:failed                List failed jobs
+      queue:retry ID              Retry a failed job
+      notifications:list          Show the last 50 task notifications
+      schedule:run                Run due scheduled tasks
+      down, up                    Enable or disable maintenance mode
+      test                        Run blood test
+    """
+
+pub fn port_number(arg: str) -> u16 fails { Usage } {
+    let raw = if arg.starts_with("--port=") { arg[7..].clone() } else { arg.clone() }
+    let value = std.num.parse_u64(raw) ?? 0
+    if value == 0 || value > 65535 { fail Usage { message: "Use serve --port=8000 (1–65535)." } }
+    value.to_u16()
+}
+
+pub fn console<A>(routes: [Route<A>], command: str, arg: str) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+    fails { Usage, std.sys.IoError, std.Malformed } {
+    if command.starts_with("make:") {
+        let path = generate(command, arg)?
+        std.sys.Stdio.write_out("Created: $path\n")?
+        return .Some(0)
+    }
+    let with_arg: Vec<str> = ["serve", "token:create", "token:revoke", "migrate:rollback", "queue:work", "queue:retry"]
+    if !arg.is_empty() && !with_arg.contains(command) {
+        fail Usage { message: "Unexpected argument. Run list for help." }
+    }
+    match command {
+        "list" | "help" | "--help" | "-h" => std.sys.Stdio.write_out("$HELP\n")?,
+        "about" => {
+            let cfg = settings() ?? fail Usage { message: "Invalid configuration." }
+            std.sys.Stdio.write_out("LaraBlood 0.1.0\n${cfg.name} · 127.0.0.1:${cfg.port}\nSQLite: ${cfg.database}\n${routes.len()} routes\n")?
+        },
+        "route:list" | "openapi" => {
+            let b = http.RouterBuilder.new()
+            try {
+                register(routes, mut b)?
+                let _ = b.compile()?
+            } catch { err => fail Usage { message: "Route conflict: $err" } }
+            if command == "openapi" {
+                let spec = openapi(routes) ?? fail Usage { message: "Invalid OpenAPI document." }
+                std.sys.Stdio.write_out("$spec\n")?
+            }
+            else {
+                for r in routes { std.sys.Stdio.write_out("${http.method_name(r.method)}\t${r.path}\t${r.name}\t${r.group}\n")? }
+            }
+        },
+        "down" => {
+            std.sys.Fs.make_dir_all("storage")?
+            std.sys.Fs.write_atomic("storage/down", b"maintenance")?
+            std.sys.Stdio.write_out("Maintenance mode enabled.\n")?
+        },
+        "up" => {
+            if std.sys.Fs.exists("storage/down")? { std.sys.Fs.remove("storage/down")? }
+            std.sys.Stdio.write_out("Maintenance mode disabled.\n")?
+        },
+        "test" => {
+            let cmd = std.sys.command("blood")
+            std.sys.arg(mut cmd, "test")
+            cmd.stdout = .Inherit
+            cmd.stderr = .Inherit
+            let output = std.sys.Process.run_status(cmd)?
+            if output.status is .Code(code) { return .Some(code) }
+            return .Some(1)
+        },
+        _ => return .None,
+    }
+    .Some(0)
+}
+
+pub fn database_command(command: str, arg: str)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Usage, std.sys.IoError, std.Malformed, sql.Error, std.os.Errno } {
+    match command {
+        "migrate" => { std.sys.Stdio.write_out("Migrations applied: ${sql.migrate(migrations()?)?}\n")? },
+        "cache:clear" => {
+            let count = sql"DELETE FROM cache_entries".exec()?
+            std.sys.Stdio.write_out("Cache entries removed: $count\n")?
+        },
+        "queue:failed" => failed_jobs()?,
+        "queue:retry" => {
+            let id = std.num.parse_i64(arg) ?? 0
+            if id < 1 { fail Usage { message: "Provide a positive job ID." } }
+            retry_job(id)?
+            std.sys.Stdio.write_out("Job queued: $id\n")?
+        },
+        "migrate:status" => {
+            for m in migrations()? {
+                let status = if applied(m)? { "Ran" } else { "Pending" }
+                std.sys.Stdio.write_out("$status\t${m.name}\n")?
+            }
+        },
+        "migrate:rollback" => {
+            if arg != "--force" { fail Usage { message: "Rollback can delete data. Back up the database before using migrate:rollback --force." } }
+            std.sys.Stdio.write_out("Rolled back: ${rollback(migrations()?)?}\n")?
+        },
+        "token:create" | "token:revoke" => {
+            if arg.trim().is_empty() || arg.len() > 120 { fail Usage { message: "Supply a token name (1–120 bytes)." } }
+            if command == "token:create" { std.sys.Stdio.write_out("${issue_token(arg)?}\n")? }
+            else {
+                let count = sql"DELETE FROM access_tokens WHERE name = $arg".exec()?
+                if count == 0 { fail sql.Error.NotFound }
+                std.sys.Stdio.write_out("Token revoked.\n")?
+            }
+        },
+        _ => fail Usage { message: "Unknown command." },
+    }
+}

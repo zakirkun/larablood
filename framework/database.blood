@@ -1,0 +1,50 @@
+namespace larablood
+
+pub const MIGRATIONS: str = "database/migrations"
+
+pub fn migrations() -> Vec<sql.Migration> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let items: Vec<sql.Migration> = []
+    for file in std.sys.Fs.list(MIGRATIONS)? {
+        if file.kind != .File || !file.name.ends_with(".sql") || file.name.ends_with(".down.sql") { continue }
+        let path = std.path.join(MIGRATIONS, file.name)
+        let parts = std.text.split_once(file.name, "_") ?? fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        let version = std.num.parse_i64(parts.before) ?? 0
+        if version <= 0 || parts.after.len() <= 4 { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+        let up = std.sys.Fs.read_text(path)?.replace("\r\n", "\n")
+        items.push(sql.Migration { version, name: file.name.clone(), up })
+    }
+    items.sort_by { a, b => a.version.cmp(b.version) }
+    for i in 1..items.len() {
+        if items[i].version == items[i-1].version { fail std.sys.IoError { kind: .Invalid, path: items[i].name.clone() } }
+    }
+    items
+}
+
+pub fn applied(m: sql.Migration) -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM sqlite_master WHERE name = 'schema_migrations' AND type = 'table'".scalar<i64>()? == 0 { return false }
+    let stored = sql"SELECT checksum FROM schema_migrations WHERE version = ${m.version}".scalar_opt<str>()?
+    if stored is .Some(hash) {
+        if hash != sql.Migration.checksum(m.up) { fail sql.Error.MigrationMismatch { version: m.version } }
+        return true
+    }
+    false
+}
+
+// A separator on its own line keeps semicolons inside SQL literals intact.
+pub fn rollback(items: [sql.Migration]) -> str needs { sql.Db, std.sys.Fs }
+    fails { sql.Error, std.sys.IoError, std.Malformed } {
+    let latest = sql"SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1".scalar_opt<i64>()? ?? fail sql.Error.NotFound
+    for m in items {
+        if m.version != latest || !applied(m)? { continue }
+        let file = "${m.name[..m.name.len() - 4]}.down.sql"
+        let down = std.sys.Fs.read_text(std.path.join(MIGRATIONS, file))?.replace("\r\n", "\n").trim()
+        if down.is_empty() { fail sql.Error.Usage }
+        let _ = sql.tx_write() { mut tx =>
+            let count = tx.exec(sql"DELETE FROM schema_migrations WHERE version = $latest AND version = (SELECT max(version) FROM schema_migrations)")?
+            if count != 1 { fail sql.Error.Transaction }
+            for statement in down.split("\n-- next\n") { let _ = tx.exec(sql.frag(statement))? }
+        }?
+        return m.name.clone()
+    }
+    fail sql.Error.NotFound
+}
